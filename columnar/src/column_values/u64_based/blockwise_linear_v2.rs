@@ -366,7 +366,7 @@ impl BlockwiseLinearV2Reader {
         let buf = self
             .footer
             .slice(byte_start..byte_end)
-            .read_cache_bytes()
+            .read_bytes()
             .expect("failed to read coalesced block meta window");
         let slice = buf.as_slice();
 
