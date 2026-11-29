@@ -45,6 +45,11 @@ const BLOCK_SIZE: u32 = 512u32;
 /// `data_offset` is stored in these units so a u32 can address up to ~256GB.
 const BYTES_PER_BLOCK_BIT: usize = (BLOCK_SIZE / 8) as usize; // 64
 
+/// Number of consecutive `BlockMeta` entries to prefetch in a single coalesced footer read.
+const META_PREFETCH_BLOCKS: usize = 64;
+/// Maximum byte gap between two data ranges to coalesce into a single large I/O read.
+const COALESCE_GAP_BYTES: usize = 4096;
+
 /// Fixed-size footer entry: slope(8) + intercept(8) + bit_width(1) + data_offset(4) = 21 bytes.
 /// `data_offset` is stored in units of 64 bytes (BLOCK_SIZE / 8), not raw bytes,
 /// extending the addressable range from ~4GB to ~256GB per column per segment.
@@ -262,11 +267,36 @@ impl ColumnCodec<u64> for BlockwiseLinearV2Codec {
     }
 }
 
+struct MetaPrefetchWindow {
+    start_block_id: usize,
+    entries: Vec<BlockMeta>,
+}
+
+impl MetaPrefetchWindow {
+    fn empty() -> Self {
+        Self {
+            start_block_id: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, block_id: usize) -> Option<BlockMeta> {
+        if block_id >= self.start_block_id {
+            let offset = block_id - self.start_block_id;
+            self.entries.get(offset).copied()
+        } else {
+            None
+        }
+    }
+}
+
 struct CachedBlock {
     block_id: u32,
     line: Line,
     bit_unpacker: BitUnpacker,
     data: OwnedBytes,
+    meta_window: MetaPrefetchWindow,
 }
 
 struct BlockCache(std::cell::RefCell<CachedBlock>);
@@ -292,6 +322,7 @@ impl BlockCache {
             },
             bit_unpacker: BitUnpacker::new(0),
             data: OwnedBytes::empty(),
+            meta_window: MetaPrefetchWindow::empty(),
         }))
     }
 }
@@ -305,15 +336,60 @@ pub(crate) struct BlockwiseLinearV2Reader {
 }
 
 impl BlockwiseLinearV2Reader {
-    #[inline(always)]
-    fn block_meta(&self, block_id: usize) -> BlockMeta {
-        let off = block_id * BLOCK_META_SIZE;
-        let entry = self
+    // #[inline(always)]
+    // fn block_meta(&self, block_id: usize) -> BlockMeta {
+    //     let off = block_id * BLOCK_META_SIZE;
+    //     let entry = self
+    //         .footer
+    //         .slice(off..off + BLOCK_META_SIZE)
+    //         .read_cache_bytes()
+    //         .expect("failed to read block meta");
+    //     parse_block_meta(&entry)
+    // }
+
+    /// Reads `BlockMeta` using a coalesced prefetch window so consecutive small 21-byte
+    /// footer lookups are merged into a single larger I/O request.
+    fn block_meta_with_cache(&self, cache: &mut CachedBlock, block_id: usize) -> BlockMeta {
+        if let Some(meta) = cache.meta_window.get(block_id) {
+            return meta;
+        }
+
+        let total_blocks = self.footer.len() / BLOCK_META_SIZE;
+        if block_id >= total_blocks {
+            panic!("block_id {block_id} out of range for total_blocks {total_blocks}");
+        }
+
+        let end_block_id = (block_id + META_PREFETCH_BLOCKS).min(total_blocks);
+        let byte_start = block_id * BLOCK_META_SIZE;
+        let byte_end = end_block_id * BLOCK_META_SIZE;
+
+        let buf = self
             .footer
-            .slice(off..off + BLOCK_META_SIZE)
+            .slice(byte_start..byte_end)
             .read_cache_bytes()
-            .expect("failed to read block meta");
-        parse_block_meta(&entry)
+            .expect("failed to read coalesced block meta window");
+        let slice = buf.as_slice();
+
+        let count = end_block_id - block_id;
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let entry_start = i * BLOCK_META_SIZE;
+            entries.push(parse_block_meta(&slice[entry_start..entry_start + BLOCK_META_SIZE]));
+        }
+
+        let target = entries[0];
+        cache.meta_window = MetaPrefetchWindow {
+            start_block_id: block_id,
+            entries,
+        };
+        target
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn block_meta(&self, block_id: usize) -> BlockMeta {
+        let mut cache = self.cache.0.borrow_mut();
+        self.block_meta_with_cache(&mut cache, block_id)
     }
 }
 
@@ -324,7 +400,7 @@ impl ColumnValues for BlockwiseLinearV2Reader {
         let idx_within_block = idx % BLOCK_SIZE;
         let mut cache = self.cache.0.borrow_mut();
         if cache.block_id != block_id {
-            let meta = self.block_meta(block_id as usize);
+            let meta = self.block_meta_with_cache(&mut cache, block_id as usize);
             let range = meta.data_byte_range(self.data.len());
             cache.block_id = block_id;
             cache.line = meta.line;
@@ -464,6 +540,84 @@ mod tests {
             create_and_validate::<BlockwiseLinearV2Codec>(&data, "rand");
             data.reverse();
             create_and_validate::<BlockwiseLinearV2Codec>(&data, "rand");
+        }
+    }
+
+    fn build_reader(values: &[u64]) -> BlockwiseLinearV2Reader {
+        use crate::column_values::u64_based::StatsCollector;
+
+        let mut stats_collector = StatsCollector::default();
+        let mut estimator = BlockwiseLinearV2Estimator::default();
+        for &v in values {
+            stats_collector.collect(v);
+            estimator.collect(v);
+        }
+        estimator.finalize();
+        let stats = stats_collector.stats();
+
+        let mut buf = Vec::new();
+        let mut iter = values.iter().copied();
+        estimator
+            .serialize(&stats, &mut iter, &mut buf)
+            .expect("failed to serialize BlockwiseLinearV2 column");
+
+        let slice = FileSlice::from(buf);
+        BlockwiseLinearV2Codec::load(slice).expect("failed to load BlockwiseLinearV2 reader")
+    }
+
+    #[test]
+    fn test_v2_meta_prefetch_across_windows() {
+        // Build enough blocks to span multiple META_PREFETCH_BLOCKS windows.
+        let num_blocks = (META_PREFETCH_BLOCKS * 3 + 5) as u64;
+        let total_rows = (num_blocks * BLOCK_SIZE as u64) as usize;
+        let values: Vec<u64> = (0..total_rows)
+            .map(|i| {
+                let block_idx = (i as u64) / (BLOCK_SIZE as u64);
+                let within = (i as u64) % (BLOCK_SIZE as u64);
+                1_000 + block_idx * 500 + within * 7 + ((i as u64 * 13) % 31)
+            })
+            .collect();
+
+        let reader = build_reader(&values);
+        assert_eq!(reader.num_vals(), total_rows as u32);
+
+        // Probe boundary indices around each prefetch window transition.
+        let mut probe_indices = Vec::new();
+        for w in 0..=4 {
+            let boundary_row = (w * META_PREFETCH_BLOCKS * BLOCK_SIZE as usize) as u32;
+            for delta in 0..4u32 {
+                let idx = boundary_row.saturating_sub(2) + delta;
+                if (idx as usize) < total_rows {
+                    probe_indices.push(idx);
+                }
+            }
+        }
+        // Also check non-monotonic jumps across windows.
+        probe_indices.extend([0, 511, 512, total_rows as u32 - 1]);
+
+        for idx in probe_indices {
+            assert_eq!(
+                reader.get_val(idx),
+                values[idx as usize],
+                "mismatch at row {idx} across prefetch window"
+            );
+        }
+    }
+
+    #[test]
+    fn test_v2_clone_isolated_cache() {
+        let values: Vec<u64> = (0..(BLOCK_SIZE as usize * 10))
+            .map(|i| (i as u64) * 3 + 42)
+            .collect();
+        let reader_a = build_reader(&values);
+        let reader_b = reader_a.clone();
+
+        // Advance reader_a into later blocks while reading early blocks via reader_b.
+        for step in 0..200u32 {
+            let idx_a = (step * 41) % (values.len() as u32);
+            let idx_b = (values.len() as u32 - 1).saturating_sub(step * 37);
+            assert_eq!(reader_a.get_val(idx_a), values[idx_a as usize]);
+            assert_eq!(reader_b.get_val(idx_b), values[idx_b as usize]);
         }
     }
 }
