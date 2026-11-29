@@ -46,7 +46,7 @@ const BLOCK_SIZE: u32 = 512u32;
 const BYTES_PER_BLOCK_BIT: usize = (BLOCK_SIZE / 8) as usize; // 64
 
 /// Number of consecutive `BlockMeta` entries to prefetch in a single coalesced footer read.
-const META_PREFETCH_BLOCKS: usize = 64;
+const META_PREFETCH_BLOCKS: usize = 16;
 /// Maximum byte gap between two data ranges to coalesce into a single large I/O read.
 const COALESCE_GAP_BYTES: usize = 4096;
 
