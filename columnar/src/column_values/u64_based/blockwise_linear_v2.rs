@@ -37,8 +37,6 @@ use crate::column_values::u64_based::line::Line;
 use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
 use crate::column_values::{ColumnValues, VecColumn};
 
-
-
 const BLOCK_SIZE: u32 = 512u32;
 /// Bytes per block when bit_width=1: one bit per value × BLOCK_SIZE values / 8 bits-per-byte.
 /// Each additional bit of `bit_width` adds another `BYTES_PER_BLOCK_BIT` bytes.
@@ -47,8 +45,6 @@ const BYTES_PER_BLOCK_BIT: usize = (BLOCK_SIZE / 8) as usize; // 64
 
 /// Number of consecutive `BlockMeta` entries to prefetch in a single coalesced footer read.
 const META_PREFETCH_BLOCKS: usize = 16;
-/// Maximum byte gap between two data ranges to coalesce into a single large I/O read.
-const COALESCE_GAP_BYTES: usize = 4096;
 
 /// Fixed-size footer entry: slope(8) + intercept(8) + bit_width(1) + data_offset(4) = 21 bytes.
 /// `data_offset` is stored in units of 64 bytes (BLOCK_SIZE / 8), not raw bytes,
@@ -336,16 +332,6 @@ pub(crate) struct BlockwiseLinearV2Reader {
 }
 
 impl BlockwiseLinearV2Reader {
-    // #[inline(always)]
-    // fn block_meta(&self, block_id: usize) -> BlockMeta {
-    //     let off = block_id * BLOCK_META_SIZE;
-    //     let entry = self
-    //         .footer
-    //         .slice(off..off + BLOCK_META_SIZE)
-    //         .read_cache_bytes()
-    //         .expect("failed to read block meta");
-    //     parse_block_meta(&entry)
-    // }
 
     /// Reads `BlockMeta` using a coalesced prefetch window so consecutive small 21-byte
     /// footer lookups are merged into a single larger I/O request.
@@ -385,12 +371,6 @@ impl BlockwiseLinearV2Reader {
         target
     }
 
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn block_meta(&self, block_id: usize) -> BlockMeta {
-        let mut cache = self.cache.0.borrow_mut();
-        self.block_meta_with_cache(&mut cache, block_id)
-    }
 }
 
 impl ColumnValues for BlockwiseLinearV2Reader {
