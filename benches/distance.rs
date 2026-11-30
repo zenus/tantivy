@@ -132,7 +132,9 @@ fn bench_add_row_check(c: &mut Criterion) {
     group.throughput(Throughput::Elements(ROWS as u64));
     for (name, metric) in [("l2", Metric::L2), ("cosine", Metric::Cosine)] {
         for dim in [768, 1024, 1536] {
-            let opts = VectorOptions::new(dim, metric);
+            let opts = VectorOptions::default()
+                .with_dim(dim)
+                .with_metric(metric);
             let rows: Vec<u8> = (0..ROWS)
                 .flat_map(|row| f32_to_le_bytes(&make_f32(dim, 100 + row as u64)))
                 .collect();

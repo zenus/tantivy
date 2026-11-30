@@ -108,6 +108,11 @@ impl FieldEntry {
         self.field_type.is_indexed()
     }
 
+    /// Returns true if the field is vector field.
+    pub fn is_vector(&self) -> bool {
+        self.field_type.is_vector()
+    }
+
     /// Returns true if the field is normed
     pub fn has_fieldnorms(&self) -> bool {
         self.field_type.has_fieldnorms()

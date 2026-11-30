@@ -177,7 +177,7 @@ pub(crate) fn value_type_to_column_type(typ: Type) -> Option<ColumnType> {
         Type::IpAddr => Some(ColumnType::IpAddr),
         Type::Json => None,
         Type::Custom => None,
-        Type::Vector => None,
+        Type::Vector => Some(ColumnType::Bytes),
     }
 }
 

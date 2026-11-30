@@ -204,14 +204,16 @@ impl FlatVecWriter {
         let mut fields = BTreeMap::new();
         for (field, entry) in schema.fields() {
             if let FieldType::Vector(opts) = entry.field_type() {
-                fields.insert(
-                    field,
-                    FieldBuffer {
-                        present_doc_ids: Vec::new(),
-                        row_bytes: Vec::new(),
-                        admission: RowAdmission::new(opts),
-                    },
-                );
+                if entry.is_indexed() {
+                    fields.insert(
+                        field,
+                        FieldBuffer {
+                            present_doc_ids: Vec::new(),
+                            row_bytes: Vec::new(),
+                            admission: RowAdmission::new(opts),
+                        },
+                    );
+                }
             }
         }
         Self {
@@ -336,7 +338,7 @@ pub(crate) fn merge_flat(
     let has_vector_field = ctx
         .schema
         .fields()
-        .any(|(_, entry)| matches!(entry.field_type(), FieldType::Vector(_)));
+        .any(|(_, entry)| matches!(entry.field_type(), FieldType::Vector(_)) && entry.is_indexed());
     if !has_vector_field {
         return Ok(());
     }
@@ -364,6 +366,9 @@ pub(crate) fn merge_flat(
 
     let mut id_maps = Vec::new();
     for (field, entry) in ctx.schema.fields() {
+        if !entry.is_indexed() {
+            continue;
+        }
         let opts = match entry.field_type() {
             FieldType::Vector(opts) => opts,
             _ => continue,

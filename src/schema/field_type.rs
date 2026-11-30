@@ -270,6 +270,11 @@ impl FieldType {
         matches!(self, FieldType::Date(_))
     }
 
+    /// returns true if this is an vector field
+    pub fn is_vector(&self) -> bool {
+        matches!(self, FieldType::Vector(_))
+    }
+
     /// returns true if the field is indexed.
     pub fn is_indexed(&self) -> bool {
         match *self {
@@ -284,7 +289,7 @@ impl FieldType {
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_indexed(),
             FieldType::IpAddr(ref ip_addr_options) => ip_addr_options.is_indexed(),
             FieldType::Custom(_) => false,
-            FieldType::Vector(_) => false,
+            FieldType::Vector(ref vector_options) => vector_options.is_indexed(),
         }
     }
 
@@ -337,7 +342,7 @@ impl FieldType {
             FieldType::Facet(_) => true,
             FieldType::JsonObject(ref json_object_options) => json_object_options.is_fast(),
             FieldType::Custom(_) => false,
-            FieldType::Vector(_) => false,
+            FieldType::Vector(ref vector_options) => vector_options.is_fast(),
         }
     }
 
